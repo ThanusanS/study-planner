@@ -34,7 +34,10 @@ import {
   Crown,
   Trash2,
   Radio,
-  Volume1
+  Volume1,
+  Video,
+  ExternalLink,
+  X
 } from "lucide-react";
 import planService, { UserPlan } from "../services/planService";
 import coStudyService, { StudyRoom, StudyRoomMessage, StudyRoomMember } from "../services/coStudyService";
@@ -94,6 +97,10 @@ export const CoStudyRooms: React.FC<{ onNavigateToBilling?: () => void }> = ({ o
   const [isAudioPlayingState, setIsAudioPlayingState] = useState(true);
   const [isAudioConnecting, setIsAudioConnecting] = useState(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  // Embedded video call (Jitsi Meet) integration states
+  const [activeZoomLink, setActiveZoomLink] = useState<string | null>(null);
+  const [isVideoMinimized, setIsVideoMinimized] = useState(false);
 
   // Synchronize audio element playback state with react state
   useEffect(() => {
@@ -225,7 +232,30 @@ export const CoStudyRooms: React.FC<{ onNavigateToBilling?: () => void }> = ({ o
       
       // Filter out TIMER_SYNC signaling messages from general chat display
       const chatMessages = list.filter(m => !m.message.startsWith("TIMER_SYNC:"));
-      setChatLogs(chatMessages);
+
+      // Detect active Zoom meeting from chat history (check last ZOOM signal)
+      const lastZoomSignal = [...list].reverse().find(m =>
+        m.message.startsWith("📹 ZOOM_LINK:") || m.message === "📹 ZOOM_END"
+      );
+      if (lastZoomSignal && lastZoomSignal.message.startsWith("📹 ZOOM_LINK:")) {
+        const link = lastZoomSignal.message.replace("📹 ZOOM_LINK:", "").trim();
+        setActiveZoomLink(link);
+      } else {
+        setActiveZoomLink(null);
+      }
+
+      // Transform Zoom signal messages into readable text for chat display
+      const transformedMessages = chatMessages.map(m => {
+        if (m.message.startsWith("📹 ZOOM_LINK:")) {
+          return { ...m, message: "📹 Video call started! Click the meeting banner above to join." };
+        }
+        if (m.message === "📹 ZOOM_END") {
+          return { ...m, message: "📹 The video call session has ended." };
+        }
+        return m;
+      });
+
+      setChatLogs(transformedMessages);
 
       // Extract the last synchronization signal to catch up hot-joining peers
       const lastSync = [...list].reverse().find(m => m.message.startsWith("TIMER_SYNC:"));
@@ -492,6 +522,18 @@ export const CoStudyRooms: React.FC<{ onNavigateToBilling?: () => void }> = ({ o
           return; // Suppress from chat log state
         }
 
+        // Intercept Zoom meeting link signals
+        if (newMsg.message.startsWith("📹 ZOOM_LINK:")) {
+          const link = newMsg.message.replace("📹 ZOOM_LINK:", "").trim();
+          setActiveZoomLink(link);
+          // Convert to a readable chat message instead of raw signal
+          newMsg.message = `📹 Video call started! Click the meeting banner above to join.`;
+        }
+        if (newMsg.message === "📹 ZOOM_END") {
+          setActiveZoomLink(null);
+          newMsg.message = `📹 The video call session has ended.`;
+        }
+
         setChatLogs(prev => {
           if (prev.some(m => m.$id === newMsg.$id)) return prev;
 
@@ -541,6 +583,7 @@ export const CoStudyRooms: React.FC<{ onNavigateToBilling?: () => void }> = ({ o
     setIsMusicPlaying(false);
     setChatLogs([]);
     setPeers([]);
+    setActiveZoomLink(null);
 
     // Stop any playing radio audio
     if (audioRef.current) {
@@ -729,6 +772,62 @@ export const CoStudyRooms: React.FC<{ onNavigateToBilling?: () => void }> = ({ o
     }
   };
 
+  // ─── EMBEDDED VIDEO CALL HANDLERS (Jitsi Meet) ───
+
+  // Generate a unique Jitsi room name from study room ID
+  const generateJitsiRoomName = (roomId: string): string => {
+    const sanitized = roomId.replace(/[^a-zA-Z0-9]/g, "").substring(0, 20);
+    return `StudyPlanner_${sanitized}`;
+  };
+
+  // Start an embedded Jitsi video call inside the study room
+  const handleStartVideoCall = async () => {
+    if (!joinedRoom) return;
+
+    const jitsiRoomName = generateJitsiRoomName(joinedRoom.$id || "room");
+    const jitsiUrl = `https://meet.jit.si/${jitsiRoomName}#config.prejoinConfig.enabled=false&config.startWithAudioMuted=true&config.startWithVideoMuted=false&userInfo.displayName=${encodeURIComponent(userName)}`;
+
+    setActiveZoomLink(jitsiUrl);
+    setIsVideoMinimized(false);
+
+    // Broadcast to all room members via chat signal
+    try {
+      await coStudyService.sendMessage({
+        roomId: joinedRoom.$id!,
+        senderId: "system",
+        senderName: "Focus Bot",
+        message: `📹 ZOOM_LINK:${jitsiUrl}`,
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        isSystem: true
+      });
+      toast.success("Video call started! All room members can now join.");
+    } catch (err) {
+      console.error("Failed to broadcast video call:", err);
+      toast.error("Failed to start video call.");
+    }
+  };
+
+  // End the active embedded video call
+  const handleEndZoomMeeting = async () => {
+    setActiveZoomLink(null);
+    setIsVideoMinimized(false);
+    if (!joinedRoom) return;
+
+    try {
+      await coStudyService.sendMessage({
+        roomId: joinedRoom.$id!,
+        senderId: "system",
+        senderName: "Focus Bot",
+        message: `📹 ZOOM_END`,
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        isSystem: true
+      });
+      toast.info("Video call ended.");
+    } catch (err) {
+      console.error("Failed to broadcast video call end:", err);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* ─── PAGE HEADER ─── */}
@@ -891,6 +990,24 @@ export const CoStudyRooms: React.FC<{ onNavigateToBilling?: () => void }> = ({ o
                 <PlusCircle className="w-4 h-4 animate-bounce" />
                 Invite Friends
               </Button>
+              {/* Zoom / Video Call Button */}
+              {activeZoomLink ? (
+                <Button
+                  onClick={handleEndZoomMeeting}
+                  className="bg-red-500/10 hover:bg-red-500/20 text-red-600 dark:text-red-400 font-extrabold text-xs h-9 rounded-xl gap-1.5 cursor-pointer border border-red-500/20 transition-all flex items-center px-4.5"
+                >
+                  <Video className="w-4 h-4" />
+                  End Call
+                </Button>
+              ) : (
+                <Button
+                  onClick={handleStartVideoCall}
+                  className="bg-blue-500/10 hover:bg-blue-500/20 text-blue-600 dark:text-blue-400 font-extrabold text-xs h-9 rounded-xl gap-1.5 cursor-pointer border border-blue-500/20 transition-all flex items-center px-4.5"
+                >
+                  <Video className="w-4 h-4" />
+                  Start Video Call
+                </Button>
+              )}
               {joinedRoom.creatorId === userId && joinedRoom.creatorId !== "system" && (
                 <Button
                   onClick={() => handleDeleteRoom(joinedRoom.$id || "")}
@@ -905,6 +1022,91 @@ export const CoStudyRooms: React.FC<{ onNavigateToBilling?: () => void }> = ({ o
               </Badge>
             </div>
           </div>
+
+          {activeZoomLink && (
+            <Card className="border border-blue-500/30 shadow-lg overflow-hidden relative">
+              <div className="absolute top-0 inset-x-0 h-1 bg-gradient-to-r from-blue-500 to-indigo-600 animate-pulse" />
+              <div className="flex items-center justify-between p-3 bg-gradient-to-r from-blue-500/10 via-blue-500/5 to-indigo-500/10 border-b border-blue-500/20">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-lg bg-blue-600 text-white flex items-center justify-center shadow-md shrink-0">
+                    <Video className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <p className="text-xs font-black text-foreground flex items-center gap-1.5">
+                      Video Call Active
+                      <span className="relative flex h-2 w-2">
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75" />
+                        <span className="relative inline-flex rounded-full h-2 w-2 bg-blue-500" />
+                      </span>
+                    </p>
+                    <p className="text-[9px] text-muted-foreground font-medium">Jitsi Meet • Free • Encrypted</p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    onClick={() => setIsVideoMinimized(!isVideoMinimized)}
+                    className="h-8 w-8 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent/60 cursor-pointer"
+                    title={isVideoMinimized ? "Expand video" : "Minimize video"}
+                  >
+                    {isVideoMinimized ? (
+                      <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+                    ) : (
+                      <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+                    )}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    onClick={() => window.open(activeZoomLink, "_blank", "noopener,noreferrer")}
+                    className="h-8 w-8 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent/60 cursor-pointer"
+                    title="Open in new tab"
+                  >
+                    <ExternalLink className="w-4 h-4" />
+                  </Button>
+                  <Button
+                    onClick={handleEndZoomMeeting}
+                    className="bg-red-600 hover:bg-red-700 text-white font-extrabold text-[10px] h-8 rounded-lg gap-1 cursor-pointer flex items-center px-3 shadow-sm"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    End
+                  </Button>
+                </div>
+              </div>
+
+              {!isVideoMinimized && (
+                <div className="w-full bg-black" style={{ aspectRatio: "16/9", minHeight: "300px", maxHeight: "500px" }}>
+                  <iframe
+                    src={activeZoomLink}
+                    width="100%"
+                    height="100%"
+                    style={{ border: "none" }}
+                    allow="camera; microphone; display-capture; autoplay; clipboard-write; fullscreen"
+                    allowFullScreen
+                    title="Study Room Video Call"
+                  />
+                </div>
+              )}
+
+              {isVideoMinimized && (
+                <div className="px-4 py-2.5 bg-accent/30 flex items-center justify-between">
+                  <p className="text-[10px] text-muted-foreground font-bold flex items-center gap-1.5">
+                    <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-pulse" />
+                    Video call minimized — click expand to show
+                  </p>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setIsVideoMinimized(false)}
+                    className="text-[10px] h-7 px-2.5 rounded-lg font-bold text-blue-600 dark:text-blue-400 hover:bg-blue-500/10 cursor-pointer"
+                  >
+                    Expand
+                  </Button>
+                </div>
+              )}
+            </Card>
+          )}
 
           {/* Mobile Tab Bar (Visible only on mobile/tablet) */}
           <div className="flex lg:hidden border border-border/60 bg-card/45 backdrop-blur-md rounded-2xl p-1 gap-1">
@@ -1593,6 +1795,7 @@ export const CoStudyRooms: React.FC<{ onNavigateToBilling?: () => void }> = ({ o
           </form>
         </DialogContent>
       </Dialog>
+
     </div>
   );
 };
